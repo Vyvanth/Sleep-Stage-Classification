@@ -30,6 +30,7 @@ from .models import (
 from .report_evaluation import evaluate_report
 from .reporting import generate_grounded_report
 from .temporal import (
+    confidence_gated_predictions,
     default_sleep_transition_matrix,
     estimate_transition_by_record,
     smooth_by_record as smooth_probability_sequences,
@@ -409,7 +410,7 @@ def cmd_temporal_benchmark(args: argparse.Namespace) -> None:
     )
     test_probabilities = predict_proba(result.model, X_test)
     baseline_predictions = np.argmax(test_probabilities, axis=1)
-    print("[4/7] Cross-fitting probability calibration and tuning HMM decoding...", flush=True)
+    print("[4/8] Cross-fitting probability calibration and tuning HMM decoding...", flush=True)
     calibration_oof = cross_fitted_calibrated_probabilities(
         oof, y_train, train_metadata["subject_id"].to_numpy(), cv_folds=args.oof_folds
     )
@@ -434,13 +435,13 @@ def cmd_temporal_benchmark(args: argparse.Namespace) -> None:
         calibrated_test_probabilities, test_records, test_epochs, transition, tuned_weight
     )
 
-    print("[5/7] Training the linear-chain CRF...", flush=True)
+    print("[5/8] Training the linear-chain CRF...", flush=True)
     crf = TorchLinearChainCRF(n_states=len(STAGE_ORDER)).fit(
         calibration_oof, y_train, train_records, train_epochs, epochs=args.crf_epochs
     )
     crf_predictions = crf.predict(calibrated_test_probabilities, test_records, test_epochs)
 
-    print("[6/7] Training the window BiLSTM...", flush=True)
+    print("[6/8] Training the window BiLSTM...", flush=True)
     selected = result.selected_feature_names
     bilstm_candidates = [("weighted_ce", 0.0)]
     if args.bilstm_loss == "focal":
@@ -490,7 +491,60 @@ def cmd_temporal_benchmark(args: argparse.Namespace) -> None:
         bilstm.predict(X_test[selected], test_records, test_epochs), baseline_predictions
     )
 
-    print("[7/7] Writing comparison tables and confusion matrices...", flush=True)
+    print("[7/8] Selecting the confidence-gated HMM-BiLSTM hybrid...", flush=True)
+    validation_positions = selected_bilstm.validation_positions_
+    inner_train_positions = selected_bilstm.training_positions_
+    inner_transition = estimate_transition_by_record(
+        y_train[inner_train_positions],
+        train_records[inner_train_positions],
+        train_epochs[inner_train_positions],
+        n_states=len(STAGE_ORDER),
+    )
+    selection_bilstm_predictions = _fill_sequence_edges(
+        selected_bilstm.predict(X_train[selected], train_records, train_epochs),
+        np.argmax(calibration_oof, axis=1),
+    )
+    training_confidence = calibration_oof.max(axis=1)
+    hybrid_candidates = []
+    for weight in candidate_weights:
+        inner_hmm_predictions = smooth_probability_sequences(
+            calibration_oof, train_records, train_epochs, inner_transition, weight
+        )
+        for threshold in [0.0, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95, 1.01]:
+            candidate_predictions = confidence_gated_predictions(
+                inner_hmm_predictions[validation_positions],
+                selection_bilstm_predictions[validation_positions],
+                training_confidence[validation_positions],
+                threshold,
+            )
+            candidate_overall, candidate_per_class = comparison_tables(
+                y_train[validation_positions],
+                {"hybrid": candidate_predictions},
+                list(result.label_encoder.classes_),
+            )
+            score = candidate_overall.iloc[0].to_dict()
+            score["n1_f1"] = float(candidate_per_class.loc[candidate_per_class["stage"] == "N1", "f1"].iloc[0])
+            score.update({"transition_weight": weight, "confidence_threshold": threshold})
+            hybrid_candidates.append(score)
+    hybrid_config = max(
+        hybrid_candidates,
+        key=lambda item: (item[args.hybrid_selection_metric], item["macro_f1"], item["accuracy"]),
+    )
+    hybrid_hmm_predictions = smooth_probability_sequences(
+        calibrated_test_probabilities,
+        test_records,
+        test_epochs,
+        transition,
+        hybrid_config["transition_weight"],
+    )
+    hybrid_predictions = confidence_gated_predictions(
+        hybrid_hmm_predictions,
+        bilstm_predictions,
+        calibrated_test_probabilities.max(axis=1),
+        hybrid_config["confidence_threshold"],
+    )
+
+    print("[8/8] Writing comparison tables and confusion matrices...", flush=True)
     class_names = list(result.label_encoder.classes_)
     predictions = {
         "baseline_epoch_independent": baseline_predictions,
@@ -498,6 +552,7 @@ def cmd_temporal_benchmark(args: argparse.Namespace) -> None:
         "hmm_viterbi": hmm_predictions,
         "linear_chain_crf": crf_predictions,
         "window_bilstm": bilstm_predictions,
+        "confidence_gated_hmm_bilstm": hybrid_predictions,
     }
     overall, per_class = comparison_tables(y_test, predictions, class_names)
     overall.to_csv(output_dir / "temporal_comparison_overall.csv", index=False)
@@ -520,6 +575,10 @@ def cmd_temporal_benchmark(args: argparse.Namespace) -> None:
         "hmm_transition_matrix": transition.tolist(),
         "hmm_selection_metric": args.hmm_selection_metric,
         "hmm_training_oof_candidates": hmm_tuning_scores,
+        "hybrid_selection_metric": args.hybrid_selection_metric,
+        "hybrid_transition_weight": hybrid_config["transition_weight"],
+        "hybrid_confidence_threshold": hybrid_config["confidence_threshold"],
+        "hybrid_training_validation_candidates": hybrid_candidates,
         "probability_calibration": "cross-fitted multinomial logistic calibration on baseline OOF probabilities",
         "lightgbm_params": parameters,
         "nested_tuning": args.tune_on_training,
@@ -744,6 +803,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["macro_f1", "n1_f1"],
         default="macro_f1",
         help="Training-validation metric used for BiLSTM early stopping and auto loss selection",
+    )
+    temporal_benchmark.add_argument(
+        "--hybrid-selection-metric",
+        choices=["accuracy", "macro_f1", "n1_f1"],
+        default="macro_f1",
+        help="Training-validation metric used to select the HMM-BiLSTM hybrid gate",
     )
     temporal_benchmark.add_argument("--context-lags", type=int, default=1, help="Use previous/next epoch spectral features from the same recording")
     temporal_benchmark.add_argument("--tune-on-training", action="store_true", help="Tune LightGBM only within the final training subjects before evaluation")

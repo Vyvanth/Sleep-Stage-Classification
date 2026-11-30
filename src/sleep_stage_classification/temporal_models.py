@@ -171,6 +171,8 @@ class WindowBiLSTM:
             else np.asarray(record_ids)[positions]
         )
         train_idx, validation_idx = next(split.split(windows, targets, window_groups))
+        self.training_positions_ = positions[train_idx]
+        self.validation_positions_ = positions[validation_idx]
         counts = np.bincount(targets[train_idx], minlength=5)
         weights = counts.sum() / np.maximum(counts, 1)
         class_weights = torch.tensor(weights, dtype=torch.float32, device=self.device)

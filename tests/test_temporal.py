@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from sleep_stage_classification.temporal import (
+    confidence_gated_predictions,
     estimate_transition_by_record,
     estimate_transition_matrix,
     smooth_by_record,
@@ -35,6 +36,17 @@ def test_viterbi_accepts_class_logit_biases():
     path = viterbi_smooth(probabilities, transition, class_logit_biases=np.array([0.0, 0.5]))
 
     assert path.tolist() == [1, 1]
+
+
+def test_confidence_gate_uses_contextual_prediction_only_when_uncertain():
+    output = confidence_gated_predictions(
+        stable_predictions=np.array([0, 1, 2]),
+        contextual_predictions=np.array([3, 4, 1]),
+        confidence=np.array([0.9, 0.4, 0.8]),
+        threshold=0.75,
+    )
+
+    assert output.tolist() == [0, 4, 2]
 
 
 def test_record_aware_transition_estimation_does_not_join_record_boundaries():

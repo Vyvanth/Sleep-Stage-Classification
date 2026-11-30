@@ -57,6 +57,24 @@ def smooth_by_record(
     return output
 
 
+def confidence_gated_predictions(
+    stable_predictions: np.ndarray,
+    contextual_predictions: np.ndarray,
+    confidence: np.ndarray,
+    threshold: float,
+) -> np.ndarray:
+    """Use a stable decoder for confident epochs and context near uncertainty."""
+
+    stable = np.asarray(stable_predictions, dtype=int)
+    contextual = np.asarray(contextual_predictions, dtype=int)
+    confidence = np.asarray(confidence, dtype=float)
+    if stable.shape != contextual.shape or stable.shape != confidence.shape:
+        raise ValueError("Predictions and confidence must have identical one-dimensional shapes.")
+    if not 0.0 <= threshold <= 1.01:
+        raise ValueError("threshold must be between 0 and 1.01.")
+    return np.where(confidence >= threshold, stable, contextual)
+
+
 def viterbi_smooth(
     probabilities: np.ndarray,
     transition_matrix: np.ndarray,
